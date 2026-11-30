@@ -1,8 +1,8 @@
 ---
 name: skills-app-discovery-enhanced
 description: >-
-  Use when the user wants to analyse a legacy monolithic application (Java/.NET)
-  and generate discovery artifacts — such as tech stack summaries, architecture
+  Use when the user wants to analyse a legacy monolithic application (Java/.NET
+  or Rust) and generate discovery artifacts — such as tech stack summaries, architecture
   overviews, API inventories, data models, dependency maps, and migration
   readiness reports. Optionally loads the discovery graph into Neo4j for
   querying by the skills-microservices-architect skill.
@@ -27,7 +27,7 @@ rule extraction, knowledge graph modelling, and microservice decomposition.
 ## When NOT to Use
 
 - Greenfield / target-state design (this skill maps what exists, not what should be)
-- Stacks other than Java or .NET
+- Stacks other than Java, .NET or Rust
 - Generating new microservice code (that is a separate concern)
 
 ## Operating Rules
@@ -38,6 +38,16 @@ rule extraction, knowledge graph modelling, and microservice decomposition.
 - **Emit a Method node for every method.** Each method must have a unique FQN-qualified signature.
 - **Loads are idempotent.** Every Cypher step uses `MERGE`; re-running is safe.
 - **State blind spots** at the end of Phase 1 (see Limitations section).
+- **Scope every graph record to the application and the run.** Every node carries
+  `app` (the `appName` from Step 11.1) and `runId` (the run timestamp from Step 1),
+  both in its `MERGE` key; every relationship gets `SET r.app = $app, r.runId = $runId`.
+  Several applications and runs share one Neo4j database (Community Edition has only
+  one), so a key without them merges records of different runs. Report the `app` and
+  `runId` with the results: downstream skills read only that pair.
+- **Commands are shown for bash** (Linux, macOS, WSL). On Windows use the PowerShell
+  equivalents given next to them.
+- **Rust:** follow the [Rust profile](#rust-profile) in every step; it replaces the
+  Java/.NET patterns, which do not apply to Rust code.
 
 ---
 
@@ -47,13 +57,14 @@ rule extraction, knowledge graph modelling, and microservice decomposition.
 
 Use `ask_followup_question` to confirm:
 - Root directory of the codebase (default: workspace root)
-- Language/framework (Java Spring Boot, .NET, etc.)
+- Language/framework (Java Spring Boot, .NET, Rust, etc.)
 - Whether Phase 2 (Neo4j graph) should also run
 - Whether to upload artifacts to MinIO (default: yes)
 
-Generate the run timestamp now (reuse it in Steps 9, 10, and 11):
-```powershell
-Get-Date -Format "yyyyMMdd-HHmmss"
+Generate the run timestamp now (reuse it in Steps 9, 10, and 11; it is also the `runId`):
+```bash
+date +%Y%m%d-%H%M%S
+# Windows PowerShell: Get-Date -Format "yyyyMMdd-HHmmss"
 ```
 All output for this run goes to: `context/{timestamp}/` (e.g. `context/20260626-192000/`).
 
@@ -62,13 +73,17 @@ All output for this run goes to: `context/{timestamp}/` (e.g. `context/20260626-
 1. Read project metadata using `read_file`:
    - Java: `pom.xml` lines 1–100 — extract `<artifactId>`, `<groupId>`, `<version>`, `<dependencies>`
    - .NET: `*.csproj` — extract `<AssemblyName>`, `<PackageReference>`
+   - Rust: `Cargo.toml` — `[package]` name, version, edition; `[workspace]` members;
+     `[dependencies]` (record the version requirement); `Cargo.lock` — the resolved
+     version of each dependency (see Rust profile, Technologies)
 
 2. Count lines of code using `execute_command`:
-   ```powershell
-   # Java
-   (Get-ChildItem -Recurse -Filter "*.java" | Get-Content | Measure-Object -Line).Lines
-   # .NET
-   (Get-ChildItem -Recurse -Filter "*.cs" | Get-Content | Measure-Object -Line).Lines
+   ```bash
+   # Java / .NET / Rust (generated code in target/ is excluded)
+   find . -name '*.java' -not -path '*/target/*' -print0 | xargs -0 cat | wc -l
+   find . -name '*.cs' -print0 | xargs -0 cat | wc -l
+   find . -name '*.rs' -not -path '*/target/*' -print0 | xargs -0 cat | wc -l
+   # Windows PowerShell: (Get-ChildItem -Recurse -Filter "*.java" | Get-Content | Measure-Object -Line).Lines
    ```
 
 3. Record into the `application` section of the discovery JSON (see JSON Contract below):
@@ -330,13 +345,73 @@ For any failed upload: `❌ discovery/{filename} — {error}` — log and contin
 
 ---
 
+## Rust profile
+
+Applies when the language is Rust. Java/.NET grep patterns above do not apply; use these.
+
+### Precise index first (required)
+
+Names in Rust are resolved by types, traits and macros, so text search (`grep`,
+tree-sitter based indexes) misses functions passed as values, calls written as
+`name::<T>(...)`, trait methods and macro-generated items. Calls, references and
+trait implementations come from a **rust-analyzer index of the exact revision being
+analysed**:
+
+- If the workspace provides one (for example `tools/bin/semantic-index`), use it:
+  `refs <name>` for every use with the enclosing function, `impls <Trait>` for
+  implementations, `sql` for anything else. Otherwise export SCIP yourself with
+  `rust-analyzer scip <crate-root>` and query that.
+- **Before Step 2, check the index is built for the revision of the source tree**
+  (for example `tools/bin/snapshot status`). If it is stale or missing, stop and
+  report it, or rebuild it if the workspace allows; never analyse with a stale index.
+  Record the revision in `application.revision`. Check again at the end: if the tree
+  moved during the run, the run is invalid.
+- Text search stays useful to locate files and declarations; a "zero callers" answer
+  from it proves nothing.
+
+### Mapping
+
+| Discovery concept | Rust |
+|---|---|
+| Package | crate plus module path joined with dots: `pst_writer.import.mbox` (crate name as in code: `pst-writer` → `pst_writer`); every `mod`, file or inline, is a package |
+| Class | `struct`, `enum`, `union`; `trait` → `classType: Interface`; error type with `impl std::error::Error` → `Exception`; a module holding free functions, `static` or `const` → a `Module` class with the module FQN as owner |
+| Method | `fn` in `impl` blocks and free functions (owner: the `Module` class). Signature: owner FQN, name and parameters as declared: `pst_writer.session.PstWriter.create(path: impl AsRef<Path>) -> WriterResult<Self>` |
+| Trait method implementation | trait name inside the FQN: `pst_writer.error.WriterError.<Display>.fmt(...)`, otherwise `fmt` of `Display` and `Debug` collide |
+| `dependencies.type` | `use` → `uses`; `impl Trait for Type` → `implements`; supertrait `trait A: B` → `extends`; struct field type → `uses` with `strength` counted per field |
+| `methodCalls.dispatch` | plain call → `direct`; through `dyn Trait` or a generic bound → `interface` (target: the trait method); function or closure handed to another call → `callback`; `thread::spawn`, rayon, async task → `task` |
+| Function passed as a value | `functionReferences[]`: `map(parse)`, `and_then(Result::ok)`, `on_click(handler)`; the target is the function (internal `Method` or `ExternalFunction`), never its package |
+| Macros | `macro_rules!` → a `Method` of the module with `kind: "macro"`; code generated by a macro only if the precise index resolved it, marked as generated |
+| Entry points | `fn main` of every `bin` target, clap subcommands (`#[derive(Subcommand)]` variant → handler), `build.rs` (`build-script`), GUI event handlers, exported plugin functions |
+
+### Step patterns
+
+- **Step 3 (layers):** Rust has no stereotype annotations. Derive the role from the
+  module and type: public API types of a library crate, CLI handlers, storage adapters
+  (`std::fs`, database crates), domain types. Record what the classification is based on.
+- **Step 3b (endpoints):** web frameworks — `#[get(` / `#[post(` (actix, rocket),
+  `Router::new().route(` (axum), `warp::path`; gRPC — `#[tonic::async_trait]` service impls.
+- **Step 5 (dependencies):** `^use (crate|super|self)::`, `^use <other_crate>::`; crate
+  graph from `Cargo.toml` path and workspace dependencies.
+- **Step 6 (integrations):** HTTP clients `reqwest|hyper|ureq`; gRPC `tonic`; processes
+  `Command::new`; FFI `extern "C"`, `#[link`; messaging `rdkafka|lapin|async_nats`.
+- **Step 6b (environment):** `std::env::var|env::var_os|env!\(|option_env!\(`, config files read at runtime.
+- **Step 7 (database):** `sqlx::query|diesel::|rusqlite|sea_orm|postgres::|tokio_postgres`, migrations
+  (`migrations/*.sql`). Files the program reads or writes go to `integrations[]` with
+  `protocol: "file"`, not to `tables[]`.
+- **Technologies:** `versionSpec` from `Cargo.toml` (`"1"`, `"0.4"`), `version` from
+  `Cargo.lock` (`1.0.228`). A path dependency inside the repository is a `Package`
+  dependency, not a technology.
+
+---
+
 ## JSON Contract
 
 ```jsonc
 {
   "application": {
     "name": "string",
-    "language": "Java | .NET",
+    "language": "Java | .NET | Rust",
+    "revision": "string (VCS commit the analysis was made on)",
     "totalLOC": 0,
     "architecturalStyles": ["string"],
     "requestFlow": ["string"],
@@ -344,7 +419,11 @@ For any failed upload: `❌ discovery/{filename} — {error}` — log and contin
     "designRisks": ["string"]
   },
   "technologies": [
-    { "name": "string", "category": "framework | library | database | messaging", "version": "string" }
+    {
+      "name": "string", "category": "framework | library | database | messaging",
+      "version": "string (resolved version actually built: Cargo.lock, resolved Maven/NuGet version)",
+      "versionSpec": "string (requirement as declared: Cargo.toml, pom.xml, csproj)"
+    }
   ],
   "packages": [
     { "fullyQualifiedName": "string", "name": "string", "type": "domain | infrastructure | api | config" }
@@ -354,7 +433,7 @@ For any failed upload: `❌ discovery/{filename} — {error}` — log and contin
       "fullyQualifiedName": "string",
       "name": "string",
       "package": "string",
-      "classType": "Controller | ServiceClass | RepositoryClass | DomainEntity | DTO | Configuration | Unknown",
+      "classType": "Controller | ServiceClass | RepositoryClass | DomainEntity | DTO | Configuration | Interface | Exception | Module | Unknown",
       "description": "string",
       "linesOfCode": 0,
       "numberOfMethods": 0,
@@ -365,7 +444,7 @@ For any failed upload: `❌ discovery/{filename} — {error}` — log and contin
   ],
   "methods": [
     {
-      "signature": "string (FQN-qualified, e.g. com.bank.Account.debit(double))",
+      "signature": "string (FQN-qualified, e.g. com.bank.Account.debit(double); Rust: see Rust profile)",
       "name": "string",
       "classFqn": "string",
       "description": "string",
@@ -426,7 +505,22 @@ For any failed upload: `❌ discovery/{filename} — {error}` — log and contin
     }
   ],
   "methodCalls": [
-    { "fromSignature": "string", "toSignature": "string" }
+    {
+      "fromSignature": "string", "toSignature": "string",
+      "dispatch": "direct | interface | callback | task (see Rust profile; default direct)",
+      "evidence": ["path:line"]
+    }
+  ],
+  "functionReferences": [
+    {
+      "fromSignature": "string (method in which the function is passed as a value)",
+      "toSignature": "string (the function passed; an external one gets external: true)",
+      "external": false,
+      "evidence": ["path:line"]
+    }
+  ],
+  "entryPoints": [
+    { "signature": "string", "kind": "main | cli-subcommand | build-script | event-handler | plugin-export", "evidence": ["path:line"] }
   ],
   "externalCalls": [
     { "fromSignature": "string", "package": "string", "externalClass": "string", "externalMethod": "string" }
@@ -469,7 +563,8 @@ Only run if the user confirmed Phase 2 in Step 1, and `context/discovery.json` e
 ### Graph Node Labels
 
 `Application`, `Package`, `Class`, `Method`, `Table`, `Column`,
-`BoundedContext`, `Technology`, `StoredProcedure`, `DesignPattern`, `Capability`
+`BoundedContext`, `Technology`, `StoredProcedure`, `DesignPattern`, `Capability`,
+`ExternalFunction` (a function outside the analysed code that is passed as a value)
 
 ### Graph Relationships
 
@@ -479,6 +574,8 @@ Only run if the user confirmed Phase 2 in Step 1, and `context/discovery.json` e
 | `DEPENDS_ON` | Class→Class, Class→Package | Dependencies |
 | `INVOKES` | Method→Method | Method calls |
 | `INVOKES_EXTERNAL` | Method→Package | External calls |
+| `PASSES_FUNCTION` | Method→Method, Method→ExternalFunction | A function passed as a value (callback, `map(f)`, `and_then(Result::ok)`); `dispatch` stays on the call that receives it |
+| `ENTRY_POINT` | Application→Method | `main`, CLI subcommand, build script, event handler |
 | `READS_FROM` / `WRITES_TO` | Class→Table | Data access |
 | `FOREIGN_KEY` | Table→Table | Schema FK |
 | `ACCESSES` | StoredProcedure→Table | Proc data access |
@@ -491,34 +588,42 @@ Only run if the user confirmed Phase 2 in Step 1, and `context/discovery.json` e
 ### Load Steps
 
 For each section of `discovery.json`, use `mcp__neo4j-mcp__write-cypher` with `MERGE` (never `CREATE`).
+Pass `$app` and `$runId` with every query (see Operating Rules); batch rows with
+`UNWIND $rows AS row` rather than one call per record.
+
+After the load, count what was written and report it with the pair:
+```cypher
+MATCH (n {app: $app, runId: $runId}) UNWIND labels(n) AS label
+RETURN label, count(*) AS total ORDER BY label
+```
 
 **Application node:**
 ```cypher
-MERGE (a:Application {name: $name})
-SET a.language = $language, a.totalLOC = $totalLOC
+MERGE (a:Application {app: $app, runId: $runId, name: $name})
+SET a.language = $language, a.totalLOC = $totalLOC, a.revision = $revision
 ```
 
 **Technology node + link to Application:**
 ```cypher
-MERGE (t:Technology {name: $name})
-SET t.category = $category, t.version = $version
+MERGE (t:Technology {app: $app, runId: $runId, name: $name})
+SET t.category = $category, t.version = $version, t.versionSpec = $versionSpec
 WITH t
-MATCH (a:Application {name: $appName})
+MATCH (a:Application {app: $app, runId: $runId, name: $appName})
 MERGE (a)-[:USES]->(t)
 ```
 
 **Package node + link to Application:**
 ```cypher
-MERGE (p:Package {fullyQualifiedName: $fqn})
+MERGE (p:Package {app: $app, runId: $runId, fullyQualifiedName: $fqn})
 SET p.name = $name, p.type = $type
 WITH p
-MATCH (a:Application {name: $appName})
+MATCH (a:Application {app: $app, runId: $runId, name: $appName})
 MERGE (a)-[:CONTAINS]->(p)
 ```
 
 **Class node + link to Package (now includes `classType`):**
 ```cypher
-MERGE (c:Class {fullyQualifiedName: $fqn})
+MERGE (c:Class {app: $app, runId: $runId, fullyQualifiedName: $fqn})
 SET c.name = $name, c.package = $package,
     c.classType = $classType,
     c.description = $description, c.linesOfCode = $linesOfCode,
@@ -526,114 +631,141 @@ SET c.name = $name, c.package = $package,
     c.businessRules = $businessRules,
     c.externalDependencies = $externalDependencies
 WITH c
-MATCH (p:Package {fullyQualifiedName: $packageFqn})
+MATCH (p:Package {app: $app, runId: $runId, fullyQualifiedName: $packageFqn})
 MERGE (p)-[:CONTAINS]->(c)
 ```
 
 **APIEndpoint node + `exposes` edge from Class:**
 ```cypher
-MERGE (ep:APIEndpoint {handlerMethod: $handlerMethod})
+MERGE (ep:APIEndpoint {app: $app, runId: $runId, handlerMethod: $handlerMethod})
 SET ep.path = $path, ep.httpMethod = $httpMethod,
     ep.controllerFqn = $controllerFqn, ep.summary = $summary
 WITH ep
-MATCH (c:Class {fullyQualifiedName: $controllerFqn})
+MATCH (c:Class {app: $app, runId: $runId, fullyQualifiedName: $controllerFqn})
 MERGE (c)-[:exposes]->(ep)
 MERGE (ep)-[:handled_by]->(c)
 ```
 
 **BusinessRule node + `governed_by` edge from BusinessCapability:**
 ```cypher
-MERGE (br:BusinessRule {ruleId: $ruleId})
+MERGE (br:BusinessRule {app: $app, runId: $runId, ruleId: $ruleId})
 SET br.description = $description,
     br.ruleType = $ruleType,
     br.classFqn = $classFqn,
     br.enforcedByMethod = $enforcedByMethod
 WITH br
-MATCH (m:Method {signature: $enforcedByMethod})
+MATCH (m:Method {app: $app, runId: $runId, signature: $enforcedByMethod})
 MERGE (m)-[:ENFORCES]->(br)
 ```
 
 **KafkaTopic node + `publishes`/`consumes` edge from Class:**
 ```cypher
-MERGE (kt:KafkaTopic {name: $name})
+MERGE (kt:KafkaTopic {app: $app, runId: $runId, name: $name})
 SET kt.protocol = $protocol
 WITH kt
-MATCH (c:Class {fullyQualifiedName: $classFqn})
+MATCH (c:Class {app: $app, runId: $runId, fullyQualifiedName: $classFqn})
 FOREACH (_ IN CASE $type WHEN 'publish'   THEN [1] ELSE [] END | MERGE (c)-[:publishes]->(kt))
 FOREACH (_ IN CASE $type WHEN 'subscribe' THEN [1] ELSE [] END | MERGE (c)-[:consumes]->(kt))
 ```
 
 **MQQueue node + `publishes`/`consumes` edge from Class:**
 ```cypher
-MERGE (q:MQQueue {name: $name})
+MERGE (q:MQQueue {app: $app, runId: $runId, name: $name})
 SET q.protocol = $protocol
 WITH q
-MATCH (c:Class {fullyQualifiedName: $classFqn})
+MATCH (c:Class {app: $app, runId: $runId, fullyQualifiedName: $classFqn})
 FOREACH (_ IN CASE $type WHEN 'publish'   THEN [1] ELSE [] END | MERGE (c)-[:publishes]->(q))
 FOREACH (_ IN CASE $type WHEN 'subscribe' THEN [1] ELSE [] END | MERGE (c)-[:consumes]->(q))
 ```
 
 **EnvironmentVariable node + reference edge from Class:**
 ```cypher
-MERGE (ev:EnvironmentVariable {name: $name})
+MERGE (ev:EnvironmentVariable {app: $app, runId: $runId, name: $name})
 SET ev.defaultValue = $defaultValue, ev.required = $required
 WITH ev
-MATCH (c:Class {fullyQualifiedName: $classFqn})
+MATCH (c:Class {app: $app, runId: $runId, fullyQualifiedName: $classFqn})
 MERGE (c)-[:references_env]->(ev)
 ```
 
 **Method node + link to Class:**
 ```cypher
-MERGE (m:Method {signature: $signature})
+MERGE (m:Method {app: $app, runId: $runId, signature: $signature})
 SET m.name = $name, m.classFqn = $classFqn,
     m.description = $description,
     m.businessRules = $businessRules
 WITH m
-MATCH (c:Class {fullyQualifiedName: $classFqn})
+MATCH (c:Class {app: $app, runId: $runId, fullyQualifiedName: $classFqn})
 MERGE (c)-[:CONTAINS]->(m)
 ```
 
 **Table node:**
 ```cypher
-MERGE (t:Table {name: $name})
+MERGE (t:Table {app: $app, runId: $runId, name: $name})
 ```
 
 **Column node + link to Table:**
 ```cypher
-MERGE (col:Column {fullyQualifiedName: $fqn})
+MERGE (col:Column {app: $app, runId: $runId, fullyQualifiedName: $fqn})
 SET col.name = $name, col.tableName = $tableName, col.dataType = $dataType
 WITH col
-MATCH (t:Table {name: $tableName})
+MATCH (t:Table {app: $app, runId: $runId, name: $tableName})
 MERGE (t)-[:HAS_COLUMN]->(col)
 ```
 
 **DEPENDS_ON edge (Class → Class):**
 ```cypher
-MATCH (from:Class {fullyQualifiedName: $fromFqn})
-MATCH (to:Class   {fullyQualifiedName: $toFqn})
+MATCH (from:Class {app: $app, runId: $runId, fullyQualifiedName: $fromFqn})
+MATCH (to:Class {app: $app, runId: $runId, fullyQualifiedName: $toFqn})
 MERGE (from)-[r:DEPENDS_ON]->(to)
 SET r.type = $type, r.strength = $strength
 ```
 
 **INVOKES edge (Method → Method):**
 ```cypher
-MATCH (from:Method {signature: $fromSignature})
-MATCH (to:Method   {signature: $toSignature})
-MERGE (from)-[:INVOKES]->(to)
+MATCH (from:Method {app: $app, runId: $runId, signature: $fromSignature})
+MATCH (to:Method {app: $app, runId: $runId, signature: $toSignature})
+MERGE (from)-[r:INVOKES]->(to)
+SET r.app = $app, r.runId = $runId, r.dispatch = coalesce($dispatch, 'direct'), r.evidence = $evidence
+```
+
+**PASSES_FUNCTION edge (Method → Method or ExternalFunction):**
+```cypher
+MATCH (from:Method {app: $app, runId: $runId, signature: $fromSignature})
+CALL {
+  WITH from
+  OPTIONAL MATCH (to:Method {app: $app, runId: $runId, signature: $toSignature})
+  RETURN to
+}
+WITH from, to
+FOREACH (_ IN CASE WHEN to IS NOT NULL THEN [1] ELSE [] END |
+  MERGE (from)-[r:PASSES_FUNCTION]->(to) SET r.app = $app, r.runId = $runId, r.evidence = $evidence)
+FOREACH (_ IN CASE WHEN to IS NULL THEN [1] ELSE [] END |
+  MERGE (ext:ExternalFunction {app: $app, runId: $runId, fullyQualifiedName: $toSignature})
+  MERGE (from)-[r:PASSES_FUNCTION]->(ext) SET r.app = $app, r.runId = $runId, r.evidence = $evidence)
+```
+The target is always a function, never a package: `Result::ok` becomes
+`ExternalFunction {fullyQualifiedName: "core::result::Result::ok"}`.
+
+**ENTRY_POINT edge (Application → Method):**
+```cypher
+MATCH (a:Application {app: $app, runId: $runId, name: $appName})
+MATCH (m:Method {app: $app, runId: $runId, signature: $signature})
+MERGE (a)-[r:ENTRY_POINT]->(m)
+SET r.app = $app, r.runId = $runId, r.kind = $kind, r.evidence = $evidence
 ```
 
 **INVOKES_EXTERNAL edge (Method → Package):**
 ```cypher
-MATCH (m:Method {signature: $fromSignature})
-MERGE (p:Package {fullyQualifiedName: $externalPackage})
+MATCH (m:Method {app: $app, runId: $runId, signature: $fromSignature})
+MERGE (p:Package {app: $app, runId: $runId, fullyQualifiedName: $externalPackage})
   ON CREATE SET p.name = $externalClass
 MERGE (m)-[:INVOKES_EXTERNAL]->(p)
 ```
 
 **READS_FROM / WRITES_TO edge (Class → Table):**
 ```cypher
-MATCH (c:Class {fullyQualifiedName: $classFqn})
-MATCH (t:Table {name: $tableName})
+MATCH (c:Class {app: $app, runId: $runId, fullyQualifiedName: $classFqn})
+MATCH (t:Table {app: $app, runId: $runId, name: $tableName})
 FOREACH (_ IN CASE $accessType WHEN 'READ'       THEN [1] ELSE [] END |
   MERGE (c)-[:READS_FROM]->(t)
 )
@@ -648,45 +780,45 @@ FOREACH (_ IN CASE $accessType WHEN 'READ_WRITE' THEN [1] ELSE [] END |
 
 **FOREIGN_KEY edge (Table → Table):**
 ```cypher
-MATCH (from:Table {name: $fromTable})
-MATCH (to:Table   {name: $toTable})
+MATCH (from:Table {app: $app, runId: $runId, name: $fromTable})
+MATCH (to:Table {app: $app, runId: $runId, name: $toTable})
 MERGE (from)-[r:FOREIGN_KEY {column: $column}]->(to)
 SET r.references = $references, r.onDelete = $onDelete
 ```
 
 **BoundedContext node + OWNS_DATA edges:**
 ```cypher
-MERGE (bc:BoundedContext {name: $name})
+MERGE (bc:BoundedContext {app: $app, runId: $runId, name: $name})
 SET bc.description = $description, bc.totalScore = $totalScore,
     bc.recommendation = $recommendation, bc.priority = $priority
 WITH bc
 UNWIND $ownedTables AS tableName
-  MATCH (t:Table {name: tableName})
+  MATCH (t:Table {app: $app, runId: $runId, name: tableName})
   MERGE (bc)-[:OWNS_DATA]->(t)
 ```
 
 **DesignPattern node + EXHIBITS edge:**
 ```cypher
-MERGE (dp:DesignPattern {name: $name})
+MERGE (dp:DesignPattern {app: $app, runId: $runId, name: $name})
 SET dp.description = $description
 WITH dp
 UNWIND $classes AS fqn
-  MATCH (c:Class {fullyQualifiedName: fqn})
+  MATCH (c:Class {app: $app, runId: $runId, fullyQualifiedName: fqn})
   MERGE (c)-[:EXHIBITS]->(dp)
 ```
 
 **Capability node + REALIZED_BY edge:**
 ```cypher
-MERGE (cap:Capability {name: $name})
+MERGE (cap:Capability {app: $app, runId: $runId, name: $name})
 SET cap.description = $description
 WITH cap
 UNWIND $classes AS fqn
-  MATCH (c:Class {fullyQualifiedName: fqn})
+  MATCH (c:Class {app: $app, runId: $runId, fullyQualifiedName: fqn})
   MERGE (cap)-[:REALIZED_BY]->(c)
 ```
 
 Load order: Application → Technologies → Packages → Classes → Methods → Tables → Columns →
-Dependencies → MethodCalls → ExternalCalls → DatabaseAccess → ForeignKeys →
+Dependencies → MethodCalls → FunctionReferences → EntryPoints → ExternalCalls → DatabaseAccess → ForeignKeys →
 StoredProcedures → DesignPatterns → Capabilities → BoundedContexts → Integrations →
 APIEndpoints → BusinessRules → KafkaTopics → MQQueues → EnvironmentVariables.
 
@@ -699,3 +831,9 @@ APIEndpoints → BusinessRules → KafkaTopics → MQQueues → EnvironmentVaria
 - LOC counts exclude generated code; actual complexity may differ.
 - Stored procedures discovered only if `.sql` files are present in the repo.
 - .NET analysis assumes standard EF Core patterns; Dapper/ADO.NET queries require manual review.
+- Rust: the target of a call through `dyn Trait` or a generic bound is the trait method;
+  its implementations are listed only as candidates (`dispatch: interface`). Methods
+  generated by `derive` and by macros, implicit calls (`Drop`, `Deref`, operator traits,
+  `?` conversions) and code under `cfg` conditions not enabled for the index are not in
+  the call graph unless the precise index resolved them. Name them in the coverage report.
+

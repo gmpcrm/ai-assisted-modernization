@@ -39,6 +39,13 @@ evidence-based architectural decisions via Neo4j.
 - **All Neo4j access goes through `neo4j-mcp`** — `read-cypher`, `write-cypher`, `get-schema`.
 - **All MinIO access goes through the `minio` MCP server** — `list_buckets`, `list_objects`, `download_object`, `upload_object`, `create_bucket`.
 - **Loads are idempotent.** All graph writes use `MERGE`.
+- **Read one discovery run.** Every Cypher query takes `$app` and `$runId`: the
+  application and the run that `skills-app-discovery-enhanced` reported (its run
+  timestamp). Several applications and runs share one Neo4j database, so a query
+  without them mixes runs. If the task does not name the run, take the latest one
+  and state which you used:
+  `MATCH (a:Application {app: $app}) RETURN a.runId, a.revision ORDER BY a.runId DESC LIMIT 1`.
+  Records this skill writes carry the same `app` and `runId`.
 - **Technology agnostic.** Do not reference programming languages, frameworks, ORMs, messaging libraries, or deployment technologies in any output artifact.
 
 ---
@@ -49,21 +56,21 @@ Before any architectural reasoning, retrieve objective evidence from Neo4j by ru
 
 ### Query 1 — Bounded Contexts and Data Ownership
 ```cypher
-MATCH (bc:BoundedContext)-[:OWNS_DATA]->(t:Table)
+MATCH (bc:BoundedContext {app: $app, runId: $runId})-[:OWNS_DATA]->(t:Table {app: $app, runId: $runId})
 RETURN bc.name AS context, bc.description AS description, collect(t.name) AS ownedTables
 ORDER BY bc.name
 ```
 
 ### Query 2 — Dependency Clustering
 ```cypher
-MATCH (c1:Class)-[r:DEPENDS_ON]->(c2:Class)
+MATCH (c1:Class {app: $app, runId: $runId})-[r:DEPENDS_ON]->(c2:Class {app: $app, runId: $runId})
 RETURN c1.package AS sourcePackage, c2.package AS targetPackage, count(r) AS dependencyCount
 ORDER BY dependencyCount DESC LIMIT 20
 ```
 
 ### Query 3 — Transaction Boundary Analysis
 ```cypher
-MATCH (m:Method)-[:WRITES_TO]->(t1:Table), (m)-[:WRITES_TO]->(t2:Table)
+MATCH (m:Method {app: $app, runId: $runId})-[:WRITES_TO]->(t1:Table {app: $app, runId: $runId}), (m)-[:WRITES_TO]->(t2:Table {app: $app, runId: $runId})
 WHERE t1 <> t2
 RETURN m.classFqn AS transactionalClass, m.name AS method,
        collect(DISTINCT t1.name) AS tablesModified, count(DISTINCT t1) AS tableCount
@@ -72,14 +79,14 @@ ORDER BY tableCount DESC
 
 ### Query 4 — Business Capability Discovery
 ```cypher
-MATCH (bc:BoundedContext)-[:REALIZED_BY]->(cap:Capability)
+MATCH (bc:BoundedContext {app: $app, runId: $runId})-[:REALIZED_BY]->(cap:Capability {app: $app, runId: $runId})
 RETURN bc.name AS context, collect(cap.name) AS capabilities
 ORDER BY bc.name
 ```
 
 ### Query 5 — Workflow Traversal
 ```cypher
-MATCH path = (start:Class)-[:INVOKES*1..5]->(end:Class)
+MATCH path = (start:Class {app: $app, runId: $runId})-[:INVOKES*1..5]->(end:Class {app: $app, runId: $runId})
 WHERE start.name CONTAINS 'Controller' OR start.name CONTAINS 'Facade'
 RETURN start.name AS entryPoint, [node IN nodes(path) | node.name] AS workflow, length(path) AS depth
 ORDER BY depth DESC LIMIT 10
@@ -87,7 +94,7 @@ ORDER BY depth DESC LIMIT 10
 
 ### Query 6 — Shared Table Analysis
 ```cypher
-MATCH (c1:Class)-[:READS_FROM|WRITES_TO]->(t:Table)<-[:READS_FROM|WRITES_TO]-(c2:Class)
+MATCH (c1:Class {app: $app, runId: $runId})-[:READS_FROM|WRITES_TO]->(t:Table {app: $app, runId: $runId})<-[:READS_FROM|WRITES_TO]-(c2:Class {app: $app, runId: $runId})
 WHERE c1.package <> c2.package
 RETURN t.name AS sharedTable, collect(DISTINCT c1.package) AS accessingPackages,
        count(DISTINCT c1) AS accessorCount
@@ -96,8 +103,8 @@ ORDER BY accessorCount DESC
 
 ### Query 7 — API-to-Database Traversal
 ```cypher
-MATCH (controller:Class)-[:CONTAINS]->(m:Method)-[:INVOKES*1..3]->(service:Method)
-      -[:READS_FROM|WRITES_TO]->(t:Table)
+MATCH (controller:Class {app: $app, runId: $runId})-[:CONTAINS]->(m:Method {app: $app, runId: $runId})-[:INVOKES*1..3]->(service:Method {app: $app, runId: $runId})
+      -[:READS_FROM|WRITES_TO]->(t:Table {app: $app, runId: $runId})
 WHERE controller.name CONTAINS 'Controller'
 RETURN controller.name AS apiEndpoint, m.name AS controllerMethod,
        collect(DISTINCT t.name) AS tablesAccessed
@@ -105,7 +112,7 @@ RETURN controller.name AS apiEndpoint, m.name AS controllerMethod,
 
 ### Query 8 — Duplicate Functionality Detection
 ```cypher
-MATCH (m1:Method), (m2:Method)
+MATCH (m1:Method {app: $app, runId: $runId}), (m2:Method {app: $app, runId: $runId})
 WHERE m1.name = m2.name AND m1.classFqn <> m2.classFqn AND m1.linesOfCode > 10
 RETURN m1.name AS methodName, collect(DISTINCT m1.classFqn) AS implementations,
        count(DISTINCT m1) AS duplicateCount
@@ -114,8 +121,8 @@ ORDER BY duplicateCount DESC LIMIT 10
 
 ### Query 9 — Cross-Context Dependency Analysis
 ```cypher
-MATCH (bc1:BoundedContext)-[:OWNS_DATA]->(t1:Table)<-[:READS_FROM|WRITES_TO]-(c:Class)
-      -[:READS_FROM|WRITES_TO]->(t2:Table)<-[:OWNS_DATA]-(bc2:BoundedContext)
+MATCH (bc1:BoundedContext {app: $app, runId: $runId})-[:OWNS_DATA]->(t1:Table {app: $app, runId: $runId})<-[:READS_FROM|WRITES_TO]-(c:Class {app: $app, runId: $runId})
+      -[:READS_FROM|WRITES_TO]->(t2:Table {app: $app, runId: $runId})<-[:OWNS_DATA]-(bc2:BoundedContext {app: $app, runId: $runId})
 WHERE bc1 <> bc2
 RETURN bc1.name AS sourceContext, bc2.name AS targetContext,
        count(DISTINCT c) AS crossContextClasses,
@@ -125,7 +132,7 @@ ORDER BY crossContextClasses DESC
 
 ### Query 10 — External Integration Discovery
 ```cypher
-MATCH (c:Class)-[:INTEGRATES_WITH]->(tech:Technology)
+MATCH (c:Class {app: $app, runId: $runId})-[:INTEGRATES_WITH]->(tech:Technology {app: $app, runId: $runId})
 RETURN c.package AS package, collect(DISTINCT tech.name) AS externalSystems,
        count(DISTINCT tech) AS integrationCount
 ORDER BY integrationCount DESC
@@ -133,8 +140,8 @@ ORDER BY integrationCount DESC
 
 ### Query 11 — Aggregate Root Candidates
 ```cypher
-MATCH (t:Table)
-OPTIONAL MATCH (t)<-[:FOREIGN_KEY]-(child:Table)
+MATCH (t:Table {app: $app, runId: $runId})
+OPTIONAL MATCH (t)<-[:FOREIGN_KEY]-(child:Table {app: $app, runId: $runId})
 WITH t, count(child) AS childCount
 WHERE childCount > 0
 RETURN t.name AS aggregateRoot, childCount AS childTables
@@ -143,14 +150,14 @@ ORDER BY childCount DESC
 
 ### Query 12 — Method Invocation Hotspots
 ```cypher
-MATCH (m:Method)<-[:INVOKES]-(caller:Method)
+MATCH (m:Method {app: $app, runId: $runId})<-[:INVOKES]-(caller:Method {app: $app, runId: $runId})
 RETURN m.classFqn AS targetClass, m.name AS targetMethod, count(caller) AS callerCount
 ORDER BY callerCount DESC LIMIT 20
 ```
 
 ### Query 13 — Duplicate Method Analysis
 ```cypher
-MATCH (m1:Method), (m2:Method)
+MATCH (m1:Method {app: $app, runId: $runId}), (m2:Method {app: $app, runId: $runId})
 WHERE m1.name = m2.name AND m1.classFqn <> m2.classFqn AND m1.linesOfCode > 10
 WITH m1.name AS methodName, collect(DISTINCT m1.classFqn) AS implementations,
      count(DISTINCT m1) AS duplicateCount
@@ -161,10 +168,10 @@ ORDER BY duplicateCount DESC
 
 ### Query 14 — Shared Utility Pattern Detection
 ```cypher
-MATCH (c:Class)-[:CONTAINS]->(m:Method)
+MATCH (c:Class {app: $app, runId: $runId})-[:CONTAINS]->(m:Method {app: $app, runId: $runId})
 WHERE c.name CONTAINS 'Util' OR c.name CONTAINS 'Helper' OR c.name CONTAINS 'Common'
 WITH c, count(m) AS methodCount
-MATCH (caller:Class)-[:INVOKES]->(m:Method)<-[:CONTAINS]-(c)
+MATCH (caller:Class {app: $app, runId: $runId})-[:INVOKES]->(m:Method {app: $app, runId: $runId})<-[:CONTAINS]-(c)
 WITH c, methodCount, count(DISTINCT caller) AS callerCount
 WHERE callerCount >= 5
 RETURN c.name AS utilityClass, c.package AS package, methodCount AS methods, callerCount AS consumers
@@ -173,7 +180,7 @@ ORDER BY callerCount DESC
 
 ### Query 15 — Cross-Package Invocation Hotspots
 ```cypher
-MATCH (caller:Class)-[:INVOKES]->(m:Method)<-[:CONTAINS]-(target:Class)
+MATCH (caller:Class {app: $app, runId: $runId})-[:INVOKES]->(m:Method {app: $app, runId: $runId})<-[:CONTAINS]-(target:Class {app: $app, runId: $runId})
 WHERE caller.package <> target.package
 WITH target.name AS targetClass, target.package AS targetPackage,
      m.name AS targetMethod, count(DISTINCT caller.package) AS callingPackages
@@ -184,7 +191,7 @@ ORDER BY callingPackages DESC LIMIT 20
 
 ### Query 16 — Repeated Business Logic Pattern
 ```cypher
-MATCH (m:Method)
+MATCH (m:Method {app: $app, runId: $runId})
 WHERE m.name =~ '(?i).*(validate|calculate|transform|convert|format|parse).*'
   AND m.linesOfCode > 20
 WITH m.name AS pattern, collect(DISTINCT m.classFqn) AS implementations,

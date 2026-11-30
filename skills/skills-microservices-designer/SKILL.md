@@ -119,12 +119,21 @@ Use `read_file` to load the downloaded documents into context.
 ## Step 3 — Enrich with Neo4j Graph Evidence (per service)
 
 For each service, run four Cypher queries via `mcp__neo4j-mcp__read-cypher`.
+
+**Read one discovery run.** Every Cypher query takes `$app` and `$runId`: the
+application and the run that `skills-app-discovery-enhanced` reported (its run
+timestamp). Several applications and runs share one Neo4j database, so a query
+without them mixes runs. If the task does not name the run, take the latest one
+and state which you used:
+`MATCH (a:Application {app: $app}) RETURN a.runId, a.revision ORDER BY a.runId DESC LIMIT 1`.
+Records this skill writes carry the same `app` and `runId`.
+
 If Neo4j is unreachable, log a warning, set `graphEvidence = {}`, and continue.
 
 **Query A — Business rules on classes owned by this bounded context**
 ```cypher
-MATCH (bc:BoundedContext {name: $contextName})-[:OWNS_DATA]->(t:Table)
-      <-[:WRITES_TO]-(c:Class)
+MATCH (bc:BoundedContext {app: $app, runId: $runId, name: $contextName})-[:OWNS_DATA]->(t:Table {app: $app, runId: $runId})
+      <-[:WRITES_TO]-(c:Class {app: $app, runId: $runId})
 WHERE c.businessRules IS NOT NULL
 RETURN c.name AS className, c.description AS classDescription,
        c.businessRules AS businessRules
@@ -134,8 +143,8 @@ ORDER BY c.name
 
 **Query B — Method signatures and descriptions**
 ```cypher
-MATCH (bc:BoundedContext {name: $contextName})-[:OWNS_DATA]->(t:Table)
-      <-[:WRITES_TO]-(c:Class)-[:CONTAINS]->(m:Method)
+MATCH (bc:BoundedContext {app: $app, runId: $runId, name: $contextName})-[:OWNS_DATA]->(t:Table {app: $app, runId: $runId})
+      <-[:WRITES_TO]-(c:Class {app: $app, runId: $runId})-[:CONTAINS]->(m:Method {app: $app, runId: $runId})
 WHERE m.signature IS NOT NULL AND m.description IS NOT NULL
 RETURN m.name AS methodName, m.signature AS signature,
        m.description AS description, m.businessRule AS businessRule,
@@ -146,7 +155,7 @@ ORDER BY c.name, m.name
 
 **Query C — Bounded context recommendation score**
 ```cypher
-MATCH (bc:BoundedContext {name: $contextName})
+MATCH (bc:BoundedContext {app: $app, runId: $runId, name: $contextName})
 RETURN bc.name AS name, bc.description AS description,
        bc.recommendation AS recommendation
 ```
@@ -154,7 +163,7 @@ RETURN bc.name AS name, bc.description AS description,
 
 **Query D — Cross-context DEPENDS_ON edges**
 ```cypher
-MATCH (c:Class)-[:DEPENDS_ON]->(c2:Class)
+MATCH (c:Class {app: $app, runId: $runId})-[:DEPENDS_ON]->(c2:Class {app: $app, runId: $runId})
 WHERE c.package IS NOT NULL AND c2.package IS NOT NULL
   AND (c.package CONTAINS toLower($contextName) OR c2.package CONTAINS toLower($contextName))
 RETURN c.name AS fromClass, c.package AS fromPackage,
