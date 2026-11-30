@@ -46,6 +46,13 @@ evidence-based architectural decisions via Neo4j.
   and state which you used:
   `MATCH (a:Application {app: $app}) RETURN a.runId, a.revision ORDER BY a.runId DESC LIMIT 1`.
   Records this skill writes carry the same `app` and `runId`.
+- **Data is not only tables.** Discovery records vector stores, full-text indexes,
+  key-value stores and owned files as `DataStore` nodes (`kind`, `engine`,
+  `READS_FROM` / `WRITES_TO` from classes, `DERIVED_FROM` for indexes built from other
+  data). Assign ownership of every `DataStore` to exactly one service just as for
+  tables; a derived index belongs with the service that owns its source unless it is
+  rebuilt independently:
+  `MATCH (c:Class {app: $app, runId: $runId})-[r:READS_FROM|WRITES_TO]->(ds:DataStore {app: $app, runId: $runId}) RETURN ds.name, ds.kind, type(r), collect(c.fullyQualifiedName)`.
 - **Technology agnostic.** Do not reference programming languages, frameworks, ORMs, messaging libraries, or deployment technologies in any output artifact.
 
 ---

@@ -249,6 +249,36 @@ Read DDL files (`.sql`) and entity classes to extract table/column structures.
 
 Record into `tables[]`, `columns[]`, `foreignKeys[]`, `storedProcedures[]`, `databaseAccess[]`.
 
+**Every data store, not only relational databases.** An application may keep data in
+an embedded or local store that has no DDL: a vector store, a full-text search index,
+an embedded key-value store, SQLite files. Record each one in `dataStores[]`:
+
+| `kind` | Engines (Java / .NET / Rust examples) | What to extract as `schema` |
+|---|---|---|
+| `relational` | JDBC/JPA, EF Core, SQLite (`rusqlite`, `sqlx`, `diesel`) | tables and columns (also into `tables[]` / `columns[]`), from DDL or SQL strings in code |
+| `vector` | LanceDB/Lance, Qdrant, Milvus, pgvector, `sqlite-vec`, `usearch`, HNSW libraries | collection/table name, vector field, dimension, distance metric, payload fields, index type; the embedding model that fills it |
+| `full-text` | Lucene/Elasticsearch/OpenSearch, Tantivy, Meilisearch | index name, schema fields with type and options (indexed, stored, fast), analyzer/tokenizer |
+| `key-value` | Redis, RocksDB, LMDB (`heed`), `redb`, `sled` | key layout and value type |
+| `file` | data files the application owns (its own formats, caches) | format and the code that reads/writes it |
+
+For each store record where it lives (`location`: path pattern, URL or config key),
+who writes and who reads it (class FQNs), the feature flag or configuration that
+enables it, and evidence lines. A store built from other data (an index, embeddings)
+names its source in `derivedFrom` and the code that rebuilds it. Models that produce
+embeddings go to `technologies[]` (`category: "ml-model"`) with where the model file
+comes from.
+
+**When a step does not apply.** If the analysed code has no HTTP endpoints, no
+messaging, or no data store at all (a library crate, a CLI filter), do not argue it
+anew in every document: write `Not applicable — <one line why, with evidence>` in the
+section and record instead what the code exchanges with the outside world, in
+`integrations[]`:
+- calls and data from the host program (library API: the public functions and the
+  types they accept and return), `protocol: "in-process"`;
+- files it reads or writes, `protocol: "file"`, with the formats;
+- processes it starts and operating-system services it uses (`protocol: "process"`, `"os"`);
+- the network, only if any.
+
 ### Step 8 — Business Rule Extraction
 
 Use `grep` to locate validation and computation logic:
@@ -395,9 +425,15 @@ analysed**:
 - **Step 6 (integrations):** HTTP clients `reqwest|hyper|ureq`; gRPC `tonic`; processes
   `Command::new`; FFI `extern "C"`, `#[link`; messaging `rdkafka|lapin|async_nats`.
 - **Step 6b (environment):** `std::env::var|env::var_os|env!\(|option_env!\(`, config files read at runtime.
-- **Step 7 (database):** `sqlx::query|diesel::|rusqlite|sea_orm|postgres::|tokio_postgres`, migrations
-  (`migrations/*.sql`). Files the program reads or writes go to `integrations[]` with
-  `protocol: "file"`, not to `tables[]`.
+- **Step 7 (data stores):** relational — `sqlx::query|diesel::|rusqlite|sea_orm|postgres::|tokio_postgres`,
+  migrations (`migrations/*.sql`), `CREATE TABLE` in string literals; vector —
+  `lancedb::|lance::|qdrant_client|usearch|hnsw|sqlite_vec`, with `arrow_schema` fields
+  for the vector column and dimension; full-text — `tantivy::schema|SchemaBuilder|add_text_field`;
+  key-value — `redb|sled|heed|rocksdb`; embeddings — `ort::|tokenizers::|candle_|fastembed`
+  (record the model as a technology). Stores behind a Cargo feature: record the feature
+  in `enabledBy`; check the precise index was built with that feature, otherwise say the
+  store's code was not resolved. Plain files the program reads or writes go to
+  `integrations[]` with `protocol: "file"`.
 - **Technologies:** `versionSpec` from `Cargo.toml` (`"1"`, `"0.4"`), `version` from
   `Cargo.lock` (`1.0.228`). A path dependency inside the repository is a `Package`
   dependency, not a technology.
@@ -493,7 +529,20 @@ analysed**:
       "required": true
     }
   ],
-  "tables": [{ "name": "string" }],
+  "dataStores": [
+    {
+      "name": "string (e.g. semantic-vectors, search-index, settings-db)",
+      "kind": "relational | vector | full-text | key-value | file",
+      "engine": "string (e.g. LanceDB 0.33, Tantivy, SQLite via rusqlite)",
+      "location": "string (path pattern, URL or config key)",
+      "schema": "object (see Step 7 table: fields, vector dimension and metric, analyzers, tables)",
+      "derivedFrom": "string | null (source data an index or embedding store is built from)",
+      "enabledBy": "string | null (feature flag or configuration)",
+      "writers": ["classFqn"], "readers": ["classFqn"],
+      "evidence": ["path:line"]
+    }
+  ],
+  "tables": [{ "name": "string", "dataStore": "string | null (dataStores[].name)" }],
   "columns": [
     { "fullyQualifiedName": "TABLE.column", "name": "string", "tableName": "string", "dataType": "string" }
   ],
@@ -549,7 +598,7 @@ analysed**:
     }
   ],
   "integrations": [
-    { "from": "string", "to": "string", "type": "sync | async", "protocol": "REST | gRPC | MQ | DB", "purpose": "string", "frequency": "low | medium | high" }
+    { "from": "string", "to": "string", "type": "sync | async", "protocol": "REST | gRPC | MQ | DB | in-process | file | process | os", "purpose": "string", "frequency": "low | medium | high" }
   ]
 }
 ```
@@ -564,7 +613,8 @@ Only run if the user confirmed Phase 2 in Step 1, and `context/discovery.json` e
 
 `Application`, `Package`, `Class`, `Method`, `Table`, `Column`,
 `BoundedContext`, `Technology`, `StoredProcedure`, `DesignPattern`, `Capability`,
-`ExternalFunction` (a function outside the analysed code that is passed as a value)
+`ExternalFunction` (a function outside the analysed code that is passed as a value),
+`DataStore` (relational, vector, full-text, key-value or file store)
 
 ### Graph Relationships
 
@@ -581,7 +631,10 @@ Only run if the user confirmed Phase 2 in Step 1, and `context/discovery.json` e
 | `ACCESSES` | StoredProcedure→Table | Proc data access |
 | `EXHIBITS` | Class→DesignPattern | Design pattern |
 | `REALIZED_BY` | Capability→Class | Capability realisation |
-| `OWNS_DATA` | BC→Table | Data ownership |
+| `OWNS_DATA` | BC→Table, BC→DataStore | Data ownership |
+| `READS_FROM` / `WRITES_TO` | Class→DataStore | Data store access (same names as for tables) |
+| `HAS_TABLE` | DataStore→Table | Tables of a relational store |
+| `DERIVED_FROM` | DataStore→DataStore | An index or embedding store built from another store |
 | `INTEGRATES_WITH` | BC→BC | Integration edge |
 | `USES` | App→Technology | Tech stack |
 
@@ -697,6 +750,21 @@ WITH m
 MATCH (c:Class {app: $app, runId: $runId, fullyQualifiedName: $classFqn})
 MERGE (c)-[:CONTAINS]->(m)
 ```
+
+**DataStore node + access edges:**
+```cypher
+MERGE (ds:DataStore {app: $app, runId: $runId, name: $name})
+SET ds.kind = $kind, ds.engine = $engine, ds.location = $location,
+    ds.schema = $schemaJson, ds.enabledBy = $enabledBy, ds.evidence = $evidence
+WITH ds
+UNWIND $writers AS fqn
+  MATCH (c:Class {app: $app, runId: $runId, fullyQualifiedName: fqn})
+  MERGE (c)-[w:WRITES_TO]->(ds) SET w.app = $app, w.runId = $runId
+```
+Run the same with `$readers` and `READS_FROM`. `schema` is stored as a JSON string
+(`$schemaJson`): Neo4j properties cannot hold nested maps. Link tables of a relational
+store with `MERGE (ds)-[:HAS_TABLE]->(t)`, and a derived store with
+`MERGE (index)-[:DERIVED_FROM]->(source)`.
 
 **Table node:**
 ```cypher
@@ -818,7 +886,7 @@ UNWIND $classes AS fqn
 ```
 
 Load order: Application → Technologies → Packages → Classes → Methods → Tables → Columns →
-Dependencies → MethodCalls → FunctionReferences → EntryPoints → ExternalCalls → DatabaseAccess → ForeignKeys →
+DataStores → Dependencies → MethodCalls → FunctionReferences → EntryPoints → ExternalCalls → DatabaseAccess → ForeignKeys →
 StoredProcedures → DesignPatterns → Capabilities → BoundedContexts → Integrations →
 APIEndpoints → BusinessRules → KafkaTopics → MQQueues → EnvironmentVariables.
 
